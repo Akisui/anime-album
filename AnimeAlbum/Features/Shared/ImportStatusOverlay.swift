@@ -14,8 +14,20 @@ struct ImportStatusOverlay: View {
     private var content: some View {
         if importer.isImporting {
             VStack(alignment: .leading, spacing: 8) {
-                // PDF 拆页时显示页数进度：处理到第几页 / 共几页
-                if let document = importer.documentProgress {
+                if let compose = importer.composeProgress {
+                    // 图片合成 PDF：处理到第几张 / 共几张
+                    HStack {
+                        Text("正在生成 PDF")
+                            .font(.footnote.weight(.semibold))
+                        Spacer()
+                        Text("\(compose.done)/\(compose.total)")
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: Double(compose.done), total: Double(max(compose.total, 1)))
+                } else if let document = importer.documentProgress {
+                    // PDF 拆页时显示页数进度：处理到第几页 / 共几页
                     HStack {
                         Text(importer.total > 1 ? "正在处理 PDF（\(importer.completed + 1)/\(importer.total)）" : "正在处理 PDF")
                             .font(.footnote.weight(.semibold))

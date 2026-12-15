@@ -35,6 +35,8 @@ struct AlbumDetailView: View {
     @State private var showingPhotosPicker = false
     @State private var showingFileImporter = false
     @State private var pickerItems: [PhotosPickerItem] = []
+    /// 图片合成 PDF：菜单选了来源（见 ImagesToPDF.swift）
+    @State private var pdfSource: PDFImageSource?
     @State private var frameBox = GridFrameBox()
     @State private var navItemsMotion = NavBarItemsMotion()
 
@@ -144,6 +146,7 @@ struct AlbumDetailView: View {
             }
         }
         .overlay(alignment: .bottom) { ImportStatusOverlay(importer: importer) }
+        .composesPDF(from: $pdfSource, importer: importer) { addComposedPDF($0) }
         // 从其他 App 拖图片进来：先进图库（去重）再加入本相簿
         .onDrop(of: PhotoImporter.importableTypes, isTargeted: nil) { providers in
             Task { addImported(await importer.importItemProviders(providers, context: modelContext)) }
@@ -345,6 +348,7 @@ struct AlbumDetailView: View {
                         Menu("添加照片", systemImage: "plus") {
                             addMenuItems
                         }
+                        PDFComposeMenu(source: $pdfSource)
                     }
                 }
                 .background { NavBarItemsMotion.ItemProbe(motion: navItemsMotion) }
@@ -379,6 +383,16 @@ struct AlbumDetailView: View {
             parts.append("失败 \(result.failed) 张")
         }
         importer.summary = parts.joined(separator: "，")
+    }
+
+    /// 合成的 PDF（或图库里已有的同一份）加入本相簿；提示沿用导入器的「已生成 PDF（n 页）」
+    private func addComposedPDF(_ result: PhotoImporter.ImportResult) {
+        guard !result.photos.isEmpty else { return }
+        let added = AlbumOperations.add(result.photos, to: album, in: modelContext)
+        try? modelContext.save()
+        if added > 0, let summary = importer.summary {
+            importer.summary = summary + "，已加入相簿"
+        }
     }
 
     // MARK: - 选择模式

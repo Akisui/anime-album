@@ -344,9 +344,14 @@ final class PDFPageStore: @unchecked Sendable {
         let union = scan.images.dropFirst().reduce(first.rect) { $0.union($1.rect) }
         let covered = union.intersection(box)
         guard !covered.isNull, covered.width * covered.height >= box.width * box.height * 0.5 else { return nil }
-        if scan.images.count == 1, let passthrough = jpegPassthrough(page: page, placed: first, index: index,
-                                                                    into: directory) {
-            return passthrough
+        if scan.images.count == 1 {
+            if let passthrough = jpegPassthrough(page: page, placed: first, index: index, into: directory) {
+                return passthrough
+            }
+            if let passthrough = samplePassthrough(page: page, placed: first, box: box, index: index,
+                                                   into: directory) {
+                return passthrough
+            }
         }
         // 按图片原生分辨率（多张取最密的）渲染整页成 PNG：不插值、不抗锯齿（拼接处不留缝）
         let pixelsPerPoint = scan.images.map { placed -> CGFloat in
@@ -413,6 +418,84 @@ final class PDFPageStore: @unchecked Sendable {
         }
         try? FileManager.default.removeItem(at: url)
         return nil
+    }
+
+    /// 单张正放、无损编码（Flate 等）的图片：解出的采样值直接装成图片写 PNG —— 像素与 PDF 里的逐个相同，
+    /// 颜色空间（ICC）、16 位深度照带。整页渲染那条路要经过一次颜色转换（广色域图片实测差 ±1 级）、且只出 8 位。
+    /// 条件比 JPEG 直通多两条：图片整个在页面里（超出页面的部分本来看不到）、每通道 8 或 16 位、RGB 或灰度
+    private static func samplePassthrough(page: CGPDFPage, placed: PageContentScan.PlacedImage, box: CGRect,
+                                          index: Int, into directory: URL) -> PDFPageInfo? {
+        guard let dictionary = CGPDFStreamGetDictionary(placed.stream), let size = pixelSize(of: placed.stream) else {
+            return nil
+        }
+        var bits: CGPDFInteger = 0
+        var isMask: CGPDFBoolean = 0
+        guard page.rotationAngle % 360 == 0, placed.isUpright,
+              box.insetBy(dx: -0.5, dy: -0.5).contains(placed.rect),
+              !hasKey(dictionary, "SMask"), !hasKey(dictionary, "Mask"), !hasKey(dictionary, "Decode"),
+              !(CGPDFDictionaryGetBoolean(dictionary, "ImageMask", &isMask) && isMask != 0),
+              CGPDFDictionaryGetInteger(dictionary, "BitsPerComponent", &bits), bits == 8 || bits == 16,
+              let space = sampleColorSpace(dictionary)
+        else {
+            return nil
+        }
+        let components = space.numberOfComponents
+        let bytesPerRow = size.width * components * bits / 8
+        var format = CGPDFDataFormat.raw
+        // 长度必须正好是 行字节 × 行数：不是的话说明拿到的不是纯采样值（还带着预测器字节之类），退回整页渲染
+        guard let data = CGPDFStreamCopyData(placed.stream, &format), format == .raw,
+              CFDataGetLength(data) == bytesPerRow * size.height,
+              let provider = CGDataProvider(data: data)
+        else {
+            return nil
+        }
+        // PDF 的 16 位采样是大端
+        var info = CGImageAlphaInfo.none.rawValue
+        if bits == 16 {
+            info |= CGBitmapInfo.byteOrder16Big.rawValue
+        }
+        let file = "\(index + 1).png"
+        let url = directory.appendingPathComponent(file)
+        guard let image = CGImage(width: size.width, height: size.height, bitsPerComponent: bits,
+                                  bitsPerPixel: bits * components, bytesPerRow: bytesPerRow, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider, decode: nil,
+                                  shouldInterpolate: false, intent: .defaultIntent),
+              let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return PDFPageInfo(kind: .raster, file: file, width: Double(size.width), height: Double(size.height))
+    }
+
+    /// 图片的颜色空间：DeviceRGB / DeviceGray，或带 ICC 特性文件的 RGB / 灰度；其他（调色板、CMYK、Lab 等）返回 nil
+    private static func sampleColorSpace(_ dictionary: CGPDFDictionaryRef) -> CGColorSpace? {
+        var name: UnsafePointer<CChar>?
+        if CGPDFDictionaryGetName(dictionary, "ColorSpace", &name), let name {
+            switch String(cString: name) {
+            case "DeviceRGB": return CGColorSpaceCreateDeviceRGB()
+            case "DeviceGray": return CGColorSpaceCreateDeviceGray()
+            default: return nil
+            }
+        }
+        var array: CGPDFArrayRef?
+        var family: UnsafePointer<CChar>?
+        var stream: CGPDFStreamRef?
+        var format = CGPDFDataFormat.raw
+        guard CGPDFDictionaryGetArray(dictionary, "ColorSpace", &array), let array,
+              CGPDFArrayGetName(array, 0, &family), let family, String(cString: family) == "ICCBased",
+              CGPDFArrayGetStream(array, 1, &stream), let stream,
+              let profile = CGPDFStreamCopyData(stream, &format),
+              let space = CGColorSpace(iccData: profile),
+              space.model == .rgb || space.model == .monochrome
+        else {
+            return nil
+        }
+        return space
     }
 
     private static func hasKey(_ dictionary: CGPDFDictionaryRef, _ key: String) -> Bool {

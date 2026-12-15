@@ -14,6 +14,8 @@ final class PhotoImporter {
     private(set) var total = 0
     /// 正在拆页的 PDF：已处理页数 / 总页数（导入进度显示「第 x / n 页」）
     private(set) var documentProgress: (page: Int, pageCount: Int)?
+    /// 正在把图片合成 PDF：已处理张数 / 总张数（导入进度显示「正在生成 PDF」）
+    private(set) var composeProgress: (done: Int, total: Int)?
     @ObservationIgnored private var processingID: UUID?
     var summary: String?
     /// 从照片图库导入后，可以从系统相册删除原图的那些项（系统照片库的本地标识；只含确认已在推し箱里的 —— 新导入成功或本来就有）。
@@ -66,7 +68,12 @@ final class PhotoImporter {
 
     @discardableResult
     func importFiles(at urls: [URL], context: ModelContext) async -> ImportResult {
-        await runImport(count: urls.count, context: context) { index in
+        // 系统文件选择器多选时返回的顺序不保证（全选时尤其乱，用户反馈「加到相簿不按顺序」）：
+        // 按文件名排，数字按数值比（2 排在 10 前面，与「文件」App 按名称排序一致）
+        let urls = urls.sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+        return await runImport(count: urls.count, context: context) { index in
             let url = urls[index]
             let accessing = url.startAccessingSecurityScopedResource()
             defer {
@@ -77,6 +84,86 @@ final class PhotoImporter {
             }
             return .data(try Data(contentsOf: url), filename: url.lastPathComponent)
         }
+    }
+
+    // MARK: - 图片合成 PDF
+
+    /// 照片图库里选的图片按点选顺序合成一份 PDF 再导入（图片无损，见 LosslessImagePDFWriter）。
+    /// 不提供「从系统相册删除原图」：PDF 里只有画面，照片的拍摄信息、实况照片的视频都不在里面
+    @discardableResult
+    func importPickerItemsAsPDF(_ items: [PhotosPickerItem], context: ModelContext) async -> ImportResult {
+        await importAsPDF(count: items.count, name: "照片合集（\(items.count) 张）.pdf", context: context) { index in
+            try await items[index].loadTransferable(type: Data.self)
+        }
+    }
+
+    /// 文件按给定顺序合成一份 PDF 再导入（顺序由调用方定：按文件名或用户点选，这里不再排序）
+    @discardableResult
+    func importFilesAsPDF(at urls: [URL], context: ModelContext) async -> ImportResult {
+        let first = urls.first?.deletingPathExtension().lastPathComponent ?? "图片"
+        let name = urls.count > 1 ? "\(first) 等 \(urls.count) 张.pdf" : "\(first).pdf"
+        return await importAsPDF(count: urls.count, name: name, context: context) { index in
+            let url = urls[index]
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessing { url.stopAccessingSecurityScopedResource() }
+            }
+            return try Data(contentsOf: url)
+        }
+    }
+
+    private func importAsPDF(
+        count: Int, name: String, context: ModelContext,
+        load: (Int) async throws -> Data?
+    ) async -> ImportResult {
+        guard count > 0, !isImporting else { return ImportResult() }
+        isImporting = true
+        composeProgress = (0, count)
+        // 先写到临时文件（一张一张追加，不把整份 PDF 攒在内存里），再走普通的 PDF 导入
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("compose-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: file) }
+        var pages = 0
+        var unreadable = 0
+        if let writer = try? LosslessImagePDFWriter(url: file) {
+            for index in 0..<count {
+                if let data = try? await load(index), await Self.addPage(data, to: writer) {
+                    pages += 1
+                } else {
+                    unreadable += 1
+                }
+                composeProgress = (index + 1, count)
+            }
+            if (try? writer.finish()) == nil {
+                pages = 0
+            }
+        }
+        composeProgress = nil
+        guard pages > 0, let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
+            isImporting = false
+            summary = "没有能读取的图片，未生成 PDF"
+            return ImportResult()
+        }
+        let result = await runImport(count: 1, context: context, continuing: true) { _ in
+            .data(data, filename: name)
+        }
+        var text: String
+        if result.imported > 0 {
+            text = "已生成 PDF（\(pages) 页）"
+        } else if result.duplicates > 0 {
+            text = "图库中已有相同的 PDF"
+        } else {
+            text = "生成 PDF 失败"
+        }
+        if unreadable > 0 {
+            text += "，\(unreadable) 张读取失败"
+        }
+        summary = text
+        return result
+    }
+
+    /// 解码 / 编码在全局并发执行器上做，不占主线程
+    private nonisolated static func addPage(_ data: Data, to writer: LosslessImagePDFWriter) async -> Bool {
+        autoreleasepool { (try? writer.addPage(imageData: data)) != nil }
     }
 
     /// 拖入导入（iPad 分屏 / 台前调度从其他 App 拖进来，DESIGN.md §5.1 入口 2）
@@ -153,9 +240,11 @@ final class PhotoImporter {
     private func runImport(
         count: Int,
         context: ModelContext,
+        continuing: Bool = false,
         payload: (Int) async throws -> Payload?
     ) async -> ImportResult {
-        guard count > 0, !isImporting else { return ImportResult() }
+        // continuing：合成 PDF 之后接着导入，isImporting 已经是 true
+        guard count > 0, continuing || !isImporting else { return ImportResult() }
         isImporting = true
         total = count
         completed = 0

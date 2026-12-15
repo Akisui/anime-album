@@ -34,6 +34,8 @@ private struct LibraryPage: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var showingPhotosPicker = false
     @State private var showingFileImporter = false
+    /// 图片合成 PDF：菜单选了来源（见 ImagesToPDF.swift）
+    @State private var pdfSource: PDFImageSource?
     @State private var frameBox = GridFrameBox()
 
     @State private var isSelecting = false
@@ -50,6 +52,7 @@ private struct LibraryPage: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbarContent }
                 .overlay(alignment: .bottom) { ImportStatusOverlay(importer: importer) }
+                .composesPDF(from: $pdfSource, importer: importer)
                 // 从其他 App 拖图片进来（iPad 分屏 / 台前调度）
                 .onDrop(of: PhotoImporter.importableTypes, isTargeted: nil) { providers in
                     Task { await importer.importItemProviders(providers, context: modelContext) }
@@ -253,6 +256,7 @@ private struct LibraryPage: View {
         Button("从文件导入", systemImage: "folder") {
             showingFileImporter = true
         }
+        PDFComposeMenu(source: $pdfSource)
     }
 
 
